@@ -1,43 +1,25 @@
-/*
-From MakeCode Arcade IntelliSense:
-setTimeout(func: () => void, delay: number): number
-
-From MDN
-https://developer.mozilla.org/en-US/docs/Web/API/setTimeout
-setTimeout(code)
-setTimeout(code, delay)
-
-setTimeout(functionRef)
-setTimeout(functionRef, delay)
-setTimeout(functionRef, delay, param1)
-setTimeout(functionRef, delay, param1, param2)
-setTimeout(functionRef, delay, param1, param2, ... , paramN)
-
-Return value
-The returned timeoutID is a positive integer value which identifies
-the timer created by the call to setTimeout().
-This value can be passed to clearTimeout() to cancel the timeout.
-
-It is guaranteed that a timeoutID value will never be reused by
-a subsequent call to setTimeout() or setInterval() on the same object
-(a window or a worker).
-However, different objects use separate pools of IDs.
-*/
-
-// Run any outstanding timers each update cycle.
-basic.forever(timer.runTimers)
+// Run any outstanding timers in a dedicated background fiber for ~1ms precision.
+control.runInBackground(() => {
+    while (true) {
+        timer.runTimers()
+        basic.pause(1)
+    }
+})
 
 //% color=#700204 icon="\uf254"
 //% groups='[]'
 namespace timer {
-    interface timerInfo {
-        fn: () => void,
-        delay: number,
-        loop: boolean,
+    interface TimerInfo {
+        id: number
+        fn: () => void
+        delay: number
+        loop: boolean
         nextRun: number
+        active: boolean
     }
 
-    let timers: timerInfo[] = []
+    let timers: TimerInfo[] = []
+    let nextId = 1 // Positive integers per MDN spec so IDs are always truthy
 
     /**
      * Cancels repeated action which was set up using setInterval().
@@ -50,43 +32,67 @@ namespace timer {
      * Clears the delay set by setTimeout().
      */
     export function clearTimeout(timeoutID: number): void {
-        if (timers.length > timeoutID) {
-            timers[timeoutID].nextRun = -1
+        if (!timeoutID || timeoutID <= 0) return
+        for (let i = 0; i < timers.length; i++) {
+            if (timers[i].id === timeoutID) {
+                timers[i].active = false
+                timers.splice(i, 1)
+                return
+            }
         }
     }
 
     export function runTimers(): void {
-        for (let t of timers.filter(function (value: timerInfo, index: number): boolean {
-            return value.nextRun > -1 && control.millis() >= value.nextRun
-        })) {
-            t.fn()
-            t.nextRun = t.loop ?
-                t.nextRun = control.millis() + t.delay :
-                -1
+        if (timers.length === 0) return
+
+        const now = control.millis()
+        // Snapshot active timers so callbacks adding/removing timers don't break iteration
+        const snapshot = timers.slice()
+
+        for (let i = 0; i < snapshot.length; i++) {
+            const t = snapshot[i]
+            // Check t.active in case an earlier callback in this tick cleared this timer
+            if (t.active && now >= t.nextRun) {
+                if (t.loop) {
+                    // Prevent drift while avoiding rapid catch-up bursts after long pauses
+                    t.nextRun += t.delay
+                    if (t.nextRun <= now) {
+                        t.nextRun = now + t.delay
+                    }
+                } else {
+                    clearTimeout(t.id)
+                }
+                t.fn()
+            }
         }
+    }
+
+    function createTimer(func: () => void, delay: number, loop: boolean): number {
+        const clampedDelay = Math.max(0, delay || 0)
+        const id = nextId++
+        timers.push({
+            id: id,
+            fn: func,
+            delay: clampedDelay,
+            loop: loop,
+            nextRun: control.millis() + clampedDelay,
+            active: true
+        })
+        return id
     }
 
     /**
      * Calls a function with a fixed time delay between each call to that function.
      */
-    export function setInterval(func: () => void, delay: number): number {
-        let toReturn: number = setTimeout(func, delay)
-        timers[toReturn].loop = true
-        return toReturn
+    export function setInterval(func: () => void, delay: number = 0): number {
+        return createTimer(func, delay, true)
     }
 
     /**
      * Calls a function after specified delay.
      */
-    export function setTimeout(func: () => void, delay: number): number {
-        let toReturn: number = timers.length
-        timers.push({
-            fn: func,
-            delay: delay,
-            loop: false,
-            nextRun: control.millis() + delay
-        })
-        return toReturn
+    export function setTimeout(func: () => void, delay: number = 0): number {
+        return createTimer(func, delay, false)
     }
 
     /**
@@ -96,19 +102,30 @@ namespace timer {
     //% block="after $time do"
     //% time.defl=500
     //% handlerStatement=1
-    //% %time=timePicker ms"
-    export function after(time: number, thenDo: () => void) {
+    //% time.shadow=timePicker
+    export function after(time: number, thenDo: () => void): void {
         setTimeout(thenDo, time)
     }
 
     /**
-     * Run the attached code seperately from other code.
-     * This creates a seperate context for "pause" so that pauses
-     * within or without this code are seperated.
+     * Repeats the attached code on a fixed interval.
+     */
+    //% block="every $time do"
+    //% time.defl=500
+    //% handlerStatement=1
+    //% time.shadow=timePicker
+    export function every(time: number, thenDo: () => void): void {
+        setInterval(thenDo, time)
+    }
+
+    /**
+     * Run the attached code separately from other code.
+     * This creates a separate context for "pause" so that pauses
+     * within or without this code are separated.
      */
     //% block="separately do"
     //% handlerStatement=1
-    export function background(then: () => void) {
+    export function background(then: () => void): void {
         control.runInBackground(then)
     }
 
@@ -122,12 +139,16 @@ namespace timer {
     //% time.defl=500
     //% key.defl="action"
     //% handlerStatement=1
-    //% %time=timePicker ms"
-    export function debounce(key: string, time: number, thenDo: () => void) {
-        if (debounceTimeouts[key]) {
-            clearTimeout(debounceTimeouts[key])
+    //% time.shadow=timePicker
+    export function debounce(key: string, time: number, thenDo: () => void): void {
+        const safeKey = "$" + key
+        if (debounceTimeouts[safeKey]) {
+            clearTimeout(debounceTimeouts[safeKey])
         }
-        debounceTimeouts[key] = setTimeout(thenDo, time)
+        debounceTimeouts[safeKey] = setTimeout(() => {
+            delete debounceTimeouts[safeKey]
+            thenDo()
+        }, time)
     }
 
     let throttleTimeouts: { [key: string]: number } = {}
@@ -140,13 +161,14 @@ namespace timer {
     //% time.defl=500
     //% key.defl="action"
     //% handlerStatement=1
-    //% %time=timePicker ms"
-    export function throttle(key: string, time: number, thenDo: () => void) {
-        if (!throttleTimeouts[key]) {
-            thenDo();
-            throttleTimeouts[key] = setTimeout(() => {
-                throttleTimeouts[key] = null;
+    //% time.shadow=timePicker
+    export function throttle(key: string, time: number, thenDo: () => void): void {
+        const safeKey = "$" + key
+        if (!throttleTimeouts[safeKey]) {
+            throttleTimeouts[safeKey] = setTimeout(() => {
+                delete throttleTimeouts[safeKey]
             }, time)
+            thenDo()
         }
     }
 }
