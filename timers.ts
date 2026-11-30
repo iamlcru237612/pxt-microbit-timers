@@ -132,7 +132,7 @@ namespace timer {
 
         isTicking = false
 
-        // Single-pass in-place compaction (zero array allocation)
+        // Single-pass in-place compaction compatible with MakeCode STS
         if (needsCleanup) {
             let writeIdx = 0
             for (let readIdx = 0; readIdx < timers.length; readIdx++) {
@@ -140,7 +140,11 @@ namespace timer {
                     timers[writeIdx++] = timers[readIdx]
                 }
             }
-            timers.length = writeIdx
+            if (writeIdx === 0) {
+                timers = []
+            } else if (writeIdx < timers.length) {
+                timers.splice(writeIdx, timers.length - writeIdx)
+            }
         }
 
         const sleep = nextWake - control.millis()
@@ -236,7 +240,7 @@ namespace timer {
             clearTimeout(debounceTimeouts[safeKey])
         }
         debounceTimeouts[safeKey] = setTimeout(() => {
-            delete debounceTimeouts[safeKey]
+            debounceTimeouts[safeKey] = 0
             thenDo()
         }, time)
     }
@@ -257,7 +261,7 @@ namespace timer {
         const safeKey = "$" + key
         if (!throttleTimeouts[safeKey]) {
             throttleTimeouts[safeKey] = setTimeout(() => {
-                delete throttleTimeouts[safeKey]
+                throttleTimeouts[safeKey] = 0
             }, time)
             thenDo()
         }
